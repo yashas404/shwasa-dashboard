@@ -14,16 +14,22 @@ from pathlib import Path
 from datetime import datetime, timezone
 
 import streamlit as st
-import plotly.graph_objects as go
 
 from database import initialize_database, get_connection
 from gps_component import get_gps_component
 from location_services import get_nearby_air_quality
+from exposure_calculator import compute_exposure_from_db
+from forecast_service import get_next_hour_forecast
+from activity_service import (
+    ALLOWED_ALL_CATEGORIES,
+    sync_and_get_today_activity_blocks,
+    update_activity_block,
+)
 
 initialize_database()
 
-# Import dummy/static data structures
-from data import OVERVIEW_METRICS, ACTIVITY_BLOCKS, get_forecast_data
+# Import remaining static overview structures.
+from data import OVERVIEW_METRICS
 
 # ==============================================================================
 # Page Configuration & Light Theme Setup
@@ -362,6 +368,24 @@ h1, h2, h3, h4, .section-title {
     margin-right: 6px;
 }
 
+.status-dot-live {
+    background: #0d9488;
+}
+
+.overview-submetrics-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px 18px;
+    margin-bottom: 12px;
+    font-size: 0.80rem;
+    color: #475569;
+    font-family: 'JetBrains Mono', monospace;
+}
+
+.overview-submetrics-row b {
+    color: #0f766e;
+}
+
 /* -------------------------------------------------------------------------- */
 /* Today's Activity Container & Scroll Panel                                  */
 /* Requirement: Dedicated internal vertical scrollbar                         */
@@ -500,6 +524,94 @@ h1, h2, h3, h4, .section-title {
     align-items: center;
     gap: 5px;
     white-space: nowrap;
+}
+
+.badge-neutral {
+    background: #f0fdfa;
+    color: #0f766e;
+    font-size: 0.74rem;
+    font-weight: 700;
+    padding: 5px 12px;
+    border-radius: 9999px;
+    border: 1px solid #ccfbf1;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    white-space: nowrap;
+}
+
+.badge-gap {
+    background: #fffbeb;
+    color: #b45309;
+    font-size: 0.74rem;
+    font-weight: 700;
+    padding: 5px 12px;
+    border-radius: 9999px;
+    border: 1px solid #fde68a;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    white-space: nowrap;
+}
+
+.activity-row-gap {
+    background: #f8fafc;
+    border: 1px dashed #cbd5e1;
+}
+
+.activity-block-tag-gap {
+    background: #64748b;
+}
+
+.match-pill-exact {
+    color: #0f766e;
+    font-weight: 700;
+}
+
+.match-pill-fallback {
+    color: #b45309;
+    font-weight: 700;
+}
+
+.match-pill-missing {
+    color: #dc2626;
+    font-weight: 700;
+}
+
+.badge-edited {
+    background: #eff6ff;
+    color: #1d4ed8;
+    font-size: 0.70rem;
+    font-weight: 700;
+    padding: 2px 8px;
+    border-radius: 9999px;
+    border: 1px solid #bfdbfe;
+    margin-left: 6px;
+}
+
+.badge-incomplete {
+    background: #fef2f2;
+    color: #b91c1c;
+    font-size: 0.70rem;
+    font-weight: 700;
+    padding: 2px 8px;
+    border-radius: 9999px;
+    border: 1px solid #fecaca;
+    margin-left: 6px;
+}
+
+.activity-empty-state {
+    padding: 36px 16px;
+    text-align: center;
+    color: #64748b;
+    font-size: 0.90rem;
+}
+
+.activity-empty-state strong {
+    display: block;
+    color: #0f172a;
+    margin-bottom: 6px;
+    font-size: 0.98rem;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -757,11 +869,24 @@ def render_header():
 # ==============================================================================
 # UI Component: Today's Overview
 # ==============================================================================
-def render_overview_section(nearby_info: dict | None = None):
+def _format_duration_display(total_minutes: float | None) -> str:
+    """Format tracking duration cleanly without implying a full-day span."""
+    if total_minutes is None or total_minutes <= 0:
+        return "0 min"
+    if total_minutes < 60:
+        return f"{total_minutes:.1f} min"
+    hours = total_minutes / 60.0
+    return f"{hours:.2f} h ({total_minutes:.0f} min)"
+
+
+def render_overview_section(
+    nearby_info: dict | None = None,
+    exposure_info: dict | None = None,
+):
     """
     Renders the Today's Overview section with two distinct cards:
     - Card 1: Nearby PM2.5 (live nearest station with valid PM2.5, unit µg/m³)
-    - Card 2: Exposure So Far (placeholder/cumulative dose, unit µg·h/m³)
+    - Card 2: Exposure So Far (time-weighted PM2.5, exposure proxy, valid duration & intervals)
     """
     section_header_html = """
     <div class="section-heading-row">
@@ -792,6 +917,63 @@ def render_overview_section(nearby_info: dict | None = None):
     elif nearby_info and nearby_info.get("status") == "no_pm25_data":
         pm25_status = "No PM2.5 yet"
         station_caption = "Run fetcher or wait for data"
+
+    # Exposure So Far card values from compute_exposure_from_db()
+    exp_pm25_display = exposure_data["display_placeholder"]
+    exp_pm25_color = "#cbd5e1"
+    exp_chip = "Tracked Window"
+    exp_proxy_display = "—"
+    exp_duration_display = "0 min"
+    exp_intervals_display = "0"
+    exp_status_dot_class = "status-dot-indicator"
+    exp_status_text = "Insufficient Tracking Data"
+    exp_footer_note = "Need at least 2 valid GPS points"
+
+    if exposure_info:
+        exp_status = exposure_info.get("status")
+        valid_intervals = int(exposure_info.get("valid_interval_count") or 0)
+        excluded_intervals = int(exposure_info.get("excluded_interval_count") or 0)
+        dur_minutes = float(exposure_info.get("total_valid_duration_minutes") or 0.0)
+        exp_duration_display = _format_duration_display(dur_minutes)
+        exp_intervals_display = str(valid_intervals)
+
+        if exp_status == "ok" and exposure_info.get("time_weighted_pm25") is not None:
+            tw_pm25 = float(exposure_info["time_weighted_pm25"])
+            proxy_val = float(exposure_info["exposure_proxy"])
+            exp_pm25_display = f"{tw_pm25:.1f}"
+            exp_pm25_color = "#0a2e1d"
+            exp_proxy_display = f"{proxy_val:.2f}"
+            exp_status_dot_class = "status-dot-indicator status-dot-live"
+
+            if dur_minutes < 360.0:
+                exp_chip = "Partial Window"
+                exp_status_text = "Short Tracked Period"
+                exp_footer_note = "Tracked window only (not full-day)"
+            else:
+                exp_chip = "Time-Weighted"
+                exp_status_text = "Live Time-Weighted"
+                exp_footer_note = (
+                    f"{valid_intervals} valid intervals"
+                    + (f" • {excluded_intervals} excluded" if excluded_intervals else "")
+                )
+        elif exp_status == "no_valid_intervals":
+            exp_status_text = "No Valid Exposure Result"
+            exp_footer_note = (
+                f"{excluded_intervals} interval(s) excluded (gaps/missing PM2.5)"
+                if excluded_intervals
+                else "No valid consecutive GPS intervals"
+            )
+        elif exp_status == "error":
+            exp_status_text = "Exposure Unavailable"
+            exp_footer_note = str(exposure_info.get("error") or "Could not compute exposure")
+        else:
+            total_records = int(exposure_info.get("total_records") or 0)
+            exp_status_text = "Insufficient Tracking Data"
+            exp_footer_note = (
+                f"{total_records} GPS point recorded • need ≥ 2"
+                if total_records == 1
+                else "Start GPS tracking to compute"
+            )
 
     if st.button("🔄 Refresh Air Quality", key="refresh_env_btn", type="secondary"):
         st.session_state.force_env_refresh = True
@@ -828,18 +1010,23 @@ def render_overview_section(nearby_info: dict | None = None):
             <div class="overview-accent-stripe-2"></div>
             <div class="overview-header-row">
                 <span class="overview-metric-title">{exposure_data['title']}</span>
-                <span class="overview-chip">{exposure_data['badge']}</span>
+                <span class="overview-chip">{exp_chip}</span>
             </div>
             <div class="overview-val-slot">
-                <span class="overview-empty-dash">{exposure_data['display_placeholder']}</span>
-                <span class="overview-unit-label">{exposure_data['unit']}</span>
+                <span class="overview-empty-dash" style="color: {exp_pm25_color};">{exp_pm25_display}</span>
+                <span class="overview-unit-label">µg/m³</span>
+            </div>
+            <div class="overview-submetrics-row">
+                <span>Proxy: <b>{exp_proxy_display} µg·h/m³</b></span>
+                <span>Duration: <b>{exp_duration_display}</b></span>
+                <span>Valid Intervals: <b>{exp_intervals_display}</b></span>
             </div>
             <div class="overview-footer-row">
                 <div>
-                    <span class="status-dot-indicator"></span>
-                    <span>{exposure_data['status']}</span>
+                    <span class="{exp_status_dot_class}"></span>
+                    <span>{exp_status_text}</span>
                 </div>
-                <span>Cumulative Dose</span>
+                <span>{exp_footer_note}</span>
             </div>
         </div>
         """
@@ -848,68 +1035,251 @@ def render_overview_section(nearby_info: dict | None = None):
 # ==============================================================================
 # UI Component: Today's Activity (With Dedicated Vertical Scrollbar)
 # ==============================================================================
-def render_activity_section():
+def toggle_activity_timeline_editor():
+    st.session_state.edit_timeline_open = not st.session_state.get(
+        "edit_timeline_open", False
+    )
+
+
+def render_activity_section(activity_info: dict | None = None):
     """
-    Renders Today's Activity section:
-    - Edit Timeline button near section heading, aligned right (visible, non-functional)
-    - Exactly 5 activity blocks (Block 1 - Block 5)
-    - Start time: 00:00, End time: 00:00, Duration: 00:00
-    - Indoor / Outdoor classification badges
-    - INTERNAL SCROLLBAR: Only top 3 activity blocks visible initially,
-      remaining 2 accessible by scrolling inside the container.
+    Renders Today's Activity section from saved SQLite `activity_blocks`:
+    - Displays chronological tracked periods, isolated fixes, and GPS gaps.
+    - Shows start/end time, duration, conservative category, estimated PM2.5,
+      exposure proxy, match quality, completeness, and manual-edit status.
+    - Provides interactive timeline editing via 'Edit Timeline' with overlap
+      validation, SQLite persistence, and recalculation.
     """
+    if "edit_timeline_open" not in st.session_state:
+        st.session_state.edit_timeline_open = False
+
+    timeline = (activity_info or {}).get("timeline") or []
+    tracked_count = int((activity_info or {}).get("tracked_period_count") or 0)
+    gap_count = int((activity_info or {}).get("gap_count") or 0)
+    manual_count = int((activity_info or {}).get("manual_count") or 0)
+    incomplete_count = int((activity_info or {}).get("incomplete_count") or 0)
+    date_ist = (activity_info or {}).get("date_ist") or datetime.now().strftime("%Y-%m-%d")
+
+    if tracked_count == 0 and gap_count == 0:
+        pill_text = "No Data Today"
+    elif gap_count > 0:
+        pill_text = f"{tracked_count} Tracked • {gap_count} Gap"
+    else:
+        pill_text = f"{tracked_count} Tracked"
+
     # Header row with title and Edit Timeline button aligned right
     head_left, head_right = st.columns([3, 1], vertical_alignment="center")
     with head_left:
-        render_html("""
+        render_html(f"""
             <div style="display: flex; align-items: center; gap: 10px;">
                 <h2 class="section-title"><span>⏱️</span> Today's Activity</h2>
-                <span class="section-badge-pill">5 Blocks</span>
+                <span class="section-badge-pill">{pill_text}</span>
             </div>
         """)
     with head_right:
-        # Visible, non-functional secondary button aligned right
-        st.button("✏️ Edit Timeline", key="edit_timeline_btn", type="secondary", help="Timeline editing will be available in future releases.")
-    
-    # Generate cleanly styled HTML for each activity block row
-    rows_html_list = []
-    for block in ACTIVITY_BLOCKS:
-        is_indoor = block["classification"].lower() == "indoor"
-        class_badge = (
-            '<span class="badge-indoor">🏢 Indoor</span>'
-            if is_indoor
-            else '<span class="badge-outdoor">🌲 Outdoor</span>'
+        st.button(
+            "✏️ Edit Timeline",
+            key="edit_timeline_btn",
+            type="secondary",
+            help="Edit activity categories or start/end times for saved blocks.",
+            on_click=toggle_activity_timeline_editor,
         )
-        
-        row_str = f"""
-        <div class="activity-row">
-            <div class="activity-row-left">
-                <span class="activity-block-tag">{block['block_label']}</span>
-                <div>
-                    <p class="activity-title">{block['name']}</p>
-                    <div class="activity-metrics-line">
-                        <span>Start: <b>{block['start_time']}</b></span>
-                        <span>•</span>
-                        <span>End: <b>{block['end_time']}</b></span>
-                        <span>•</span>
-                        <span>Dur: <b>{block['duration']}</b></span>
-                    </div>
-                </div>
+
+    if st.session_state.get("activity_edit_success"):
+        st.success(st.session_state.pop("activity_edit_success"))
+
+    if st.session_state.edit_timeline_open and timeline:
+        with st.container(border=True):
+            st.markdown("**Correct Activity Block**")
+            editable_blocks = [b for b in timeline if b.get("id") is not None]
+            if not editable_blocks:
+                st.info("No saved blocks available to edit.")
+            else:
+                block_options = {
+                    b["id"]: (
+                        f"#{b['id']} • {b['start_time_short']}–{b['end_time_short']} "
+                        f"• {b['category']}"
+                    )
+                    for b in editable_blocks
+                }
+                selected_id = st.selectbox(
+                    "Select block",
+                    options=list(block_options.keys()),
+                    format_func=lambda bid: block_options[bid],
+                    key="edit_block_select",
+                )
+                selected_block = next(b for b in editable_blocks if b["id"] == selected_id)
+
+                default_cat = (
+                    selected_block["category"]
+                    if selected_block["category"] in ALLOWED_ALL_CATEGORIES
+                    else "Location tracked"
+                )
+                cat_index = ALLOWED_ALL_CATEGORIES.index(default_cat)
+
+                new_category = st.selectbox(
+                    "Category",
+                    options=list(ALLOWED_ALL_CATEGORIES),
+                    index=cat_index,
+                    key=f"edit_block_category_{selected_id}",
+                )
+
+                t_col1, t_col2 = st.columns(2)
+                with t_col1:
+                    new_start = st.text_input(
+                        "Start Time (HH:MM:SS)",
+                        value=selected_block["start_time_ist"][11:19],
+                        key=f"edit_block_start_{selected_id}",
+                    )
+                with t_col2:
+                    new_end = st.text_input(
+                        "End Time (HH:MM:SS)",
+                        value=selected_block["end_time_ist"][11:19],
+                        key=f"edit_block_end_{selected_id}",
+                    )
+
+                btn_col1, btn_col2 = st.columns(2)
+                with btn_col1:
+                    if st.button("Save Correction", key="save_timeline_edit_btn", type="secondary"):
+                        res = update_activity_block(
+                            block_id=selected_id,
+                            category=new_category,
+                            start_time_str=new_start,
+                            end_time_str=new_end,
+                        )
+                        if res.get("ok"):
+                            st.session_state.activity_edit_success = (
+                                f"Updated block #{selected_id} ({new_category})."
+                            )
+                            st.session_state.edit_timeline_open = False
+                            st.rerun()
+                        else:
+                            st.error(res.get("error") or "Failed to update block.")
+                with btn_col2:
+                    if st.button("Cancel", key="cancel_timeline_edit_btn", type="secondary"):
+                        st.session_state.edit_timeline_open = False
+                        st.rerun()
+
+    if not timeline:
+        error_msg = (activity_info or {}).get("error")
+        empty_subtitle = (
+            error_msg
+            if error_msg
+            else "Start GPS tracking to record today's location timeline and matched PM2.5."
+        )
+        activity_panel_html = f"""
+        <div class="activity-wrapper-card">
+            <div class="activity-panel-header">
+                <span>Activity Timeline ({date_ist})</span>
+                <span>0 saved blocks</span>
             </div>
-            <div>
-                {class_badge}
+            <div class="activity-empty-state">
+                <strong>No activity data available for today</strong>
+                <span>{empty_subtitle}</span>
             </div>
         </div>
         """
+        render_html(activity_panel_html)
+        return
+
+    rows_html_list = []
+    tracked_index = 0
+    for entry in timeline:
+        edited_badge = (
+            '<span class="badge-edited">Edited</span>' if entry.get("is_manual") else ""
+        )
+        if entry["entry_type"] == "gps_gap":
+            row_str = f"""
+            <div class="activity-row activity-row-gap">
+                <div class="activity-row-left">
+                    <span class="activity-block-tag activity-block-tag-gap">GAP</span>
+                    <div>
+                        <p class="activity-title">GPS Tracking Gap{edited_badge}</p>
+                        <div class="activity-metrics-line">
+                            <span>Start: <b>{entry['start_time_short']}</b></span>
+                            <span>•</span>
+                            <span>End: <b>{entry['end_time_short']}</b></span>
+                            <span>•</span>
+                            <span>Dur: <b>{entry['duration_minutes']:.1f} min</b></span>
+                            <span>•</span>
+                            <span>PM2.5: <b>—</b></span>
+                            <span>•</span>
+                            <span>Proxy: <b>—</b></span>
+                        </div>
+                    </div>
+                </div>
+                <div>
+                    <span class="badge-gap">⏸️ {entry['category']}</span>
+                </div>
+            </div>
+            """
+        else:
+            tracked_index += 1
+            is_single_point = entry["entry_type"] == "tracked_point"
+            tag_label = f"Fix {tracked_index}" if is_single_point else f"Block {tracked_index}"
+            station_suffix = f" • {entry['station_name']}" if entry.get("station_name") else ""
+            dur_str = "Single fix" if is_single_point else f"{entry['duration_minutes']:.1f} min"
+
+            pm25_str = f"{entry['pm25']:.1f} µg/m³" if entry["pm25"] is not None else "Missing"
+            proxy_str = (
+                f"{entry['exposure_proxy']:.2f} µg·h/m³"
+                if entry.get("exposure_proxy") is not None
+                else "—"
+            )
+
+            if entry["match_status"] == "exact":
+                match_span = '<span class="match-pill-exact">Exact Match</span>'
+            elif entry["match_status"] == "fallback":
+                match_span = '<span class="match-pill-fallback">Fallback Match</span>'
+            else:
+                match_span = '<span class="match-pill-missing">Missing PM2.5</span>'
+
+            incomplete_badge = (
+                '<span class="badge-incomplete">Incomplete</span>'
+                if not entry.get("exposure_complete")
+                else ""
+            )
+
+            row_str = f"""
+            <div class="activity-row">
+                <div class="activity-row-left">
+                    <span class="activity-block-tag">{tag_label}</span>
+                    <div>
+                        <p class="activity-title">{entry['category']}{station_suffix}{edited_badge}{incomplete_badge}</p>
+                        <div class="activity-metrics-line">
+                            <span>Start: <b>{entry['start_time_short']}</b></span>
+                            <span>•</span>
+                            <span>End: <b>{entry['end_time_short']}</b></span>
+                            <span>•</span>
+                            <span>Dur: <b>{dur_str}</b></span>
+                            <span>•</span>
+                            <span>PM2.5: <b>{pm25_str}</b></span>
+                            <span>•</span>
+                            <span>Proxy: <b>{proxy_str}</b></span>
+                            <span>•</span>
+                            {match_span}
+                        </div>
+                    </div>
+                </div>
+                <div>
+                    <span class="badge-neutral">📍 {entry['category']}</span>
+                </div>
+            </div>
+            """
         rows_html_list.append(row_str)
-        
+
     all_rows_html = "".join(rows_html_list)
-    
+    meta_notes = [f"{len(timeline)} saved"]
+    if incomplete_count:
+        meta_notes.append(f"{incomplete_count} incomplete")
+    if manual_count:
+        meta_notes.append(f"{manual_count} edited")
+
     activity_panel_html = f"""
     <div class="activity-wrapper-card">
         <div class="activity-panel-header">
-            <span>Activity Timeline</span>
-            <span>Scroll inside (Top 3 of 5 visible)</span>
+            <span>Activity Timeline ({date_ist} IST)</span>
+            <span>{' • '.join(meta_notes)}</span>
         </div>
         <div class="activity-scroll-container">
             {all_rows_html}
@@ -919,111 +1289,28 @@ def render_activity_section():
     render_html(activity_panel_html)
 
 # ==============================================================================
-# UI Component: PM2.5 Forecast Graph (Plotly)
+# UI Component: PM2.5 Forecast
 # ==============================================================================
-def render_forecast_section():
-    """
-    Renders the PM2.5 Forecast section with a smooth Plotly line graph.
-    - X-axis: Time (next hour)
-    - Y-axis: PM2.5 concentration (µg/m³)
-    - Subtle grid matching the environmental palette
-    - Custom clean hover tooltip
-    - Clear demo/sample data badge
-    """
+def render_forecast_section(forecast: dict):
+    """Display the saved model's next-hour forecast or its unavailable reason."""
     render_html("""
         <div class="section-heading-row">
             <h2 class="section-title"><span>📈</span> PM2.5 Forecast</h2>
-            <span class="section-badge-pill" style="background: #fef3c7; color: #b45309; border-color: #fde68a;">
-                Sample Demo Data
-            </span>
         </div>
     """)
+    if not isinstance(forecast, dict) or forecast.get("status") != "ok":
+        reason = (forecast or {}).get("reason") if isinstance(forecast, dict) else None
+        st.info(f"Next-hour forecast unavailable. {reason or 'Required reading data or the trained model is unavailable.'}")
+        return
+
+    value = forecast.get("predicted_pm25")
+    timestamp = forecast.get("forecast_timestamp")
+    if value is None or timestamp is None:
+        st.info("Next-hour forecast unavailable. The model did not return a complete prediction.")
+        return
+    st.metric("Predicted PM2.5", f"{value:.2f} µg/m³")
+    st.caption(f"Forecast for {timestamp} IST · Trained ML model")
     
-    # Retrieve forecast demo timeseries
-    forecast_data = get_forecast_data()
-    timestamps = forecast_data["timestamps"]
-    pm25_vals = forecast_data["pm25"]
-    
-    # Create smooth spline line graph with Plotly
-    fig = go.Figure()
-    
-    fig.add_trace(
-        go.Scatter(
-            x=timestamps,
-            y=pm25_vals,
-            mode="lines+markers",
-            name="PM2.5 Forecast",
-            line=dict(
-                shape="spline",
-                smoothing=1.1,
-                color="#0D9488",
-                width=3.2,
-            ),
-            fill="tozeroy",
-            fillcolor="rgba(13, 148, 136, 0.08)",
-            marker=dict(
-                size=6,
-                color="#0F766E",
-                line=dict(width=2, color="#FFFFFF"),
-            ),
-            hovertemplate=(
-                "<span style='font-size:12px; font-weight:600; color:#64748B;'>%{x}</span><br>"
-                "<span style='font-size:14px; font-weight:700; color:#0F766E;'>%{y:.1f} µg/m³</span>"
-                "<extra></extra>"
-            ),
-        )
-    )
-    
-    fig.update_layout(
-        paper_bgcolor="#FFFFFF",
-        plot_bgcolor="#FFFFFF",
-        margin=dict(l=45, r=20, t=10, b=40),
-        height=275,
-        hovermode="x unified",
-        hoverlabel=dict(
-            bgcolor="#FFFFFF",
-            font_size=12,
-            font_family="Plus Jakarta Sans",
-            bordercolor="#E2E8F0",
-        ),
-        xaxis=dict(
-            title=dict(
-                text="Time (Next 60 Minutes)",
-                font=dict(size=12, color="#475569", family="Plus Jakarta Sans"),
-            ),
-            showgrid=True,
-            gridcolor="#F1F5F9",
-            gridwidth=1,
-            zeroline=False,
-            tickfont=dict(size=11, color="#64748B", family="JetBrains Mono"),
-            tickmode="auto",
-            nticks=7,
-        ),
-        yaxis=dict(
-            title=dict(
-                text="PM2.5 (µg/m³)",
-                font=dict(size=12, color="#475569", family="Plus Jakarta Sans"),
-            ),
-            showgrid=True,
-            gridcolor="#F1F5F9",
-            gridwidth=1,
-            zeroline=False,
-            tickfont=dict(size=11, color="#64748B", family="JetBrains Mono"),
-            range=[min(pm25_vals) - 5, max(pm25_vals) + 5],
-        ),
-        showlegend=False,
-    )
-    
-    # Forecast Chart Container with Border
-    with st.container(border=True):
-        st.plotly_chart(
-            fig,
-            use_container_width=True,
-            config={
-                "displayModeBar": False,
-                "responsive": True,
-            },
-        )
 
 # ==============================================================================
 # UI Component: Generate Today's Summary Action
@@ -1039,7 +1326,7 @@ def render_summary_action():
             "📊 Generate Today's Summary",
             key="generate_summary_btn",
             type="primary",
-            use_container_width=True,
+            width="stretch",
             help="Summary generation will connect to the exposure calculation module.",
         )
     
@@ -1064,12 +1351,26 @@ def main():
         force_refresh=st.session_state.force_env_refresh
     )
     st.session_state.force_env_refresh = False
+    selected_station = (nearby_info or {}).get("station")
+    forecast_info = get_next_hour_forecast(selected_station)
+
+    # Compute time-weighted PM2.5 exposure safely from existing DB records
+    try:
+        exposure_info = compute_exposure_from_db()
+    except Exception as exc:
+        exposure_info = {"status": "error", "error": str(exc)}
+
+    # Sync and read today's persistent activity blocks from SQLite
+    try:
+        activity_info = sync_and_get_today_activity_blocks()
+    except Exception as exc:
+        activity_info = {"status": "error", "error": str(exc), "timeline": []}
 
     # 1. Header (Brand: SHWASA, Dynamic Greeting: Good Afternoon)
     render_header()
 
     # 2. Today's Overview (Nearby PM2.5, Exposure So Far)
-    render_overview_section(nearby_info)
+    render_overview_section(nearby_info, exposure_info)
 
     render_html("<div style='height: 18px;'></div>")
 
@@ -1077,10 +1378,10 @@ def main():
     col_activity, col_forecast = st.columns([1, 1], gap="medium")
 
     with col_activity:
-        render_activity_section()
+        render_activity_section(activity_info)
 
     with col_forecast:
-        render_forecast_section()
+        render_forecast_section(forecast_info)
 
     # 4. Action: Generate Today's Summary
     render_summary_action()

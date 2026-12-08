@@ -127,16 +127,20 @@ def store_environmental_reading(conn, station_id: str, reading: dict, weather: d
 def fetch_and_store_all_stations() -> list[dict]:
     """Fetch live Open-Meteo PM2.5 + weather for all 9 Bengaluru stations and store in shwasa.db."""
     initialize_database()
-    conn = get_connection()
-    stations = conn.execute(
-        """
-        SELECT station_id, station_name, latitude, longitude, cpcb_site_code
-        FROM stations
-        ORDER BY station_id
-        """
-    ).fetchall()
+    read_conn = get_connection()
+    try:
+        stations = read_conn.execute(
+            """
+            SELECT station_id, station_name, latitude, longitude, cpcb_site_code
+            FROM stations
+            ORDER BY station_id
+            """
+        ).fetchall()
+    finally:
+        read_conn.close()
 
     summary = []
+    pending_readings = []
     for st in stations:
         internal_id = st["station_id"]
         site_code = st["cpcb_site_code"]
@@ -158,8 +162,6 @@ def fetch_and_store_all_stations() -> list[dict]:
                 continue
 
             weather = fetch_station_weather(lat, lon)
-            inserted = store_environmental_reading(conn, internal_id, reading, weather)
-
             summary.append({
                 "station_id": internal_id,
                 "site_code": site_code,
@@ -167,8 +169,9 @@ def fetch_and_store_all_stations() -> list[dict]:
                 "timestamp": reading["timestamp"],
                 "pm25": reading["pm25"],
                 "weather": weather,
-                "inserted": inserted,
+                "inserted": False,
             })
+            pending_readings.append((internal_id, reading, weather, len(summary) - 1))
 
         except Exception as err:
             summary.append({
@@ -181,8 +184,34 @@ def fetch_and_store_all_stations() -> list[dict]:
                 "inserted": False,
             })
 
-    conn.commit()
-    conn.close()
+    if not pending_readings:
+        return summary
+
+    conn = get_connection()
+    try:
+        try:
+            for station_id, reading, weather, summary_index in pending_readings:
+                summary[summary_index]["inserted"] = store_environmental_reading(
+                    conn, station_id, reading, weather
+                )
+            conn.commit()
+        except Exception as err:
+            try:
+                conn.rollback()
+            except Exception:
+                # Preserve the original persistence failure.
+                pass
+            for _, _, _, summary_index in pending_readings:
+                summary[summary_index].update({
+                    "station_name": f"ERROR: {err}",
+                    "timestamp": None,
+                    "pm25": None,
+                    "weather": None,
+                    "inserted": False,
+                })
+    finally:
+        conn.close()
+
     return summary
 
 
