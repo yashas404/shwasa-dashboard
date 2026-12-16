@@ -52,3 +52,32 @@ streamlit run app.py
 
 The dashboard will open automatically in your browser at `http://localhost:8501`.
 
+For a disposable manual test database, set `SHWASA_DB_PATH` before launching Streamlit:
+
+```powershell
+$env:SHWASA_DB_PATH = "$PWD\saved-places-manual-test.db"
+streamlit run app.py
+```
+
+The application initializes that separate file. Remove it after the manual check; do
+not point this variable at a database containing data you want to keep.
+
+# Optional Saved Places and location privacy
+
+Saved Places are optional and saved place matching is off by default. When enabled,
+SHWASA compares a sufficiently accurate GPS fix with circular boundaries that the
+user explicitly created. This is a local preview only in this milestone; activity
+blocks are not automatically relabeled. Historical GPS records whose accuracy was
+not recorded remain uncertain and do not produce a place match.
+
+Saved place coordinates, GPS history, and derived activity blocks are stored in the
+local SQLite database. Saved place matching does not send saved coordinates to an
+external service. The current database is single-user and is shared by anyone who
+can access the same local database file; it does not provide account-level privacy,
+database encryption, or forensic secure deletion.
+The Saved Places panel can disable matching, delete individual places, or remove
+all saved places, GPS history, and derived activity blocks. Air-quality station
+readings are retained by the location-data removal control.
+
+Local SQLite databases, journals, and location-history exports are excluded from
+Git by `.gitignore`.

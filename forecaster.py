@@ -8,7 +8,7 @@ with the main Streamlit dashboard (`app.py`).
 from __future__ import annotations
 
 import json
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -20,6 +20,7 @@ import pandas as pd
 MODEL_PATH = Path(__file__).parent / "models" / "pm25_forecaster.joblib"
 METRICS_PATH = Path(__file__).parent / "models" / "metrics.json"
 TIMESTAMP_FMT = "%Y-%m-%d %H:%M:%S"
+IST = timezone(timedelta(hours=5, minutes=30))
 
 CATEGORICAL_COLS = ["cpcb_site_code"]
 NUMERIC_COLS = [
@@ -54,13 +55,18 @@ def _to_float_or_nan(value: Any) -> float:
 
 
 def _parse_timestamp(ts_str: str | None) -> datetime:
-    """Parse an IST timestamp string (`YYYY-MM-DD HH:00:00`) or ISO string."""
-    if not ts_str:
-        return datetime.now().replace(minute=0, second=0, microsecond=0)
+    """Parse an hourly timestamp, treating naive database values as IST."""
+    if not ts_str or not str(ts_str).strip():
+        raise ValueError("A reading timestamp is required.")
     try:
-        return datetime.strptime(str(ts_str).strip(), TIMESTAMP_FMT)
+        parsed = datetime.fromisoformat(str(ts_str).strip())
     except ValueError:
-        return pd.to_datetime(ts_str).to_pydatetime()
+        parsed = pd.to_datetime(ts_str, errors="raise").to_pydatetime()
+    if parsed.tzinfo is not None:
+        parsed = parsed.astimezone(IST).replace(tzinfo=None)
+    if parsed.minute != 0 or parsed.second != 0 or parsed.microsecond != 0:
+        raise ValueError("Reading timestamp must be aligned to a whole hour.")
+    return parsed
 
 
 @lru_cache(maxsize=1)
@@ -119,6 +125,16 @@ def _build_feature_frame(input_data: dict[str, Any], ts: datetime) -> pd.DataFra
     return pd.DataFrame([row], columns=FEATURE_COLS)
 
 
+def _unavailable(reason: str, forecast_timestamp: str | None = None) -> dict[str, Any]:
+    return {
+        "predicted_pm25": None,
+        "forecast_timestamp": forecast_timestamp,
+        "model_version": None,
+        "status": "unavailable",
+        "reason": reason,
+    }
+
+
 def predict_next_hour(input_data: dict[str, Any]) -> dict[str, Any]:
     """
     Predict next-hour PM2.5 concentration (µg/m³) for a CPCB monitoring station.
@@ -133,23 +149,39 @@ def predict_next_hour(input_data: dict[str, Any]) -> dict[str, Any]:
         Dictionary with `predicted_pm25`, `forecast_timestamp`, `model_version`,
         and `status`.
     """
-    ts = _parse_timestamp(input_data.get("timestamp"))
+    if not isinstance(input_data, dict):
+        return _unavailable("Forecast inputs are missing or invalid.")
+
+    try:
+        ts = _parse_timestamp(input_data.get("timestamp"))
+    except (TypeError, ValueError, OverflowError):
+        return _unavailable("A valid hourly reading timestamp is required.")
     forecast_ts = (ts + timedelta(hours=1)).strftime(TIMESTAMP_FMT)
 
-    pipeline, model_version = _load_model_and_version()
-    if pipeline is None:
-        pm25_val = _to_float_or_nan(input_data.get("pm25"))
-        fallback_pred = round(max(0.0, pm25_val), 2) if not np.isnan(pm25_val) else 0.0
-        return {
-            "predicted_pm25": fallback_pred,
-            "forecast_timestamp": forecast_ts,
-            "model_version": model_version,
-            "status": f"fallback: model file missing at {MODEL_PATH}",
-        }
+    site_code = input_data.get("cpcb_site_code")
+    if not isinstance(site_code, str) or not site_code.strip():
+        return _unavailable("A monitoring-station code is unavailable.", forecast_ts)
 
-    features_df = _build_feature_frame(input_data, ts)
+    pm25_val = _to_float_or_nan(input_data.get("pm25"))
+    if not np.isfinite(pm25_val) or pm25_val < 0:
+        return _unavailable("A valid current PM2.5 reading is unavailable.", forecast_ts)
+
+    try:
+        features_df = _build_feature_frame(input_data, ts)
+    except Exception:
+        return _unavailable("Forecast features could not be prepared.", forecast_ts)
+
+    try:
+        pipeline, model_version = _load_model_and_version()
+    except Exception:
+        return _unavailable("The trained forecast model could not be loaded.", forecast_ts)
+    if pipeline is None:
+        return _unavailable("The trained forecast model is unavailable.", forecast_ts)
+
     try:
         raw_pred = float(pipeline.predict(features_df)[0])
+        if not np.isfinite(raw_pred):
+            return _unavailable("The model returned a non-finite prediction.", forecast_ts)
         predicted_pm25 = round(max(0.0, raw_pred), 2)
         return {
             "predicted_pm25": predicted_pm25,
@@ -157,15 +189,8 @@ def predict_next_hour(input_data: dict[str, Any]) -> dict[str, Any]:
             "model_version": model_version,
             "status": "ok",
         }
-    except Exception as exc:  # pragma: no cover - defensive runtime fallback
-        pm25_val = _to_float_or_nan(input_data.get("pm25"))
-        fallback_pred = round(max(0.0, pm25_val), 2) if not np.isnan(pm25_val) else 0.0
-        return {
-            "predicted_pm25": fallback_pred,
-            "forecast_timestamp": forecast_ts,
-            "model_version": "persistence-fallback",
-            "status": f"fallback: inference error ({exc})",
-        }
+    except Exception:
+        return _unavailable("The forecast model could not generate a prediction.", forecast_ts)
 
 
 if __name__ == "__main__":
