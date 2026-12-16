@@ -30,7 +30,7 @@
 | Model | Test Rows | MAE (µg/m³) | RMSE (µg/m³) | R² | Selected |
 |---|---:|---:|---:|---:|:---:|
 | Persistence Baseline (t -> t+1) | 22,560 | 5.7597 | 18.6446 | 0.5591 |  |
-| HistGradientBoostingRegressor | 22,853 | 6.2080 | 21.2182 | 0.4895 |  |
+| HistGradientBoostingRegressor | 22,853 | 6.2135 | 21.2500 | 0.4880 |  |
 | RandomForestRegressor | 22,853 | 6.2177 | 20.2861 | 0.5334 |  |
 | ExtraTreesRegressor | 22,853 | 6.1353 | 19.4179 | 0.5725 | **WINNER** |
 
@@ -67,7 +67,7 @@
 
 ## 6. Inference Smoke Test & Re-run Commands
 
-- **Saved model artifact:** `models\pm25_forecaster.joblib` (17.40 MB)
+- **Saved model artifact:** `models\pm25_forecaster.joblib` (18.30 MB)
 - **Full-feature `predict_next_hour()` output:** `{"predicted_pm25": 47.9, "forecast_timestamp": "2026-01-15 09:00:00", "model_version": "1.0.0", "status": "ok"}`
 - **Missing-weather/lags `predict_next_hour()` output:** `{"predicted_pm25": 60.61, "forecast_timestamp": "2026-01-15 22:00:00", "model_version": "1.0.0", "status": "ok"}`
 

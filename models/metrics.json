@@ -2,7 +2,7 @@
   "model_version": "1.0.0",
   "winner_model": "ExtraTreesRegressor",
   "model_path": "models\\pm25_forecaster.joblib",
-  "model_size_mb": 17.4043,
+  "model_size_mb": 18.2968,
   "feature_columns": [
     "cpcb_site_code",
     "pm25",
@@ -62,9 +62,9 @@
     {
       "model": "HistGradientBoostingRegressor",
       "test_rows": 22853,
-      "mae": 6.208,
-      "rmse": 21.2182,
-      "r2": 0.4895
+      "mae": 6.2135,
+      "rmse": 21.25,
+      "r2": 0.488
     },
     {
       "model": "RandomForestRegressor",
