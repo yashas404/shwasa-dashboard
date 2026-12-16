@@ -1484,32 +1484,14 @@ def render_health_guidance_section(
     )
 
     st.markdown("### A. Current Air Quality")
-    current_columns = st.columns(3)
-    with current_columns[0]:
-        latest_text = (
-            f"{current['pm25']:.2f} µg/m³" if current.get("pm25") is not None else "Unavailable"
-        )
-        st.metric("Latest hourly PM2.5 estimate", latest_text)
-        st.caption(
-            f"{current.get('station_name') or 'Selected station'} · "
-            f"{current.get('timestamp_ist') or 'No fresh reading'} IST · Open-Meteo/CAMS modelled"
-        )
-    with current_columns[1]:
-        mean_text = (
-            f"{guidance['average_pm25']:.2f} µg/m³"
-            if guidance.get("status") == "ok" else "Unavailable"
-        )
-        st.metric("Rolling 24-hour PM2.5 mean", mean_text)
-        st.caption(
-            f"{guidance.get('valid_hour_count', 0)} valid distinct hourly readings in the 24-hour window · "
-            f"{guidance.get('period_start_ist') or ''} to {guidance.get('period_end_ist') or ''} IST"
-        )
-    with current_columns[2]:
-        st.metric(
-            "Estimated PM2.5-based category",
-            category.get("name") if category else "Unavailable",
-        )
-        st.caption("Not an official overall AQI. No category is inferred when data is insufficient.")
+    latest_text = (
+        f"{current['pm25']:.2f} µg/m³" if current.get("pm25") is not None else "Unavailable"
+    )
+    st.metric("Latest hourly PM2.5 estimate", latest_text)
+    st.caption(
+        f"{current.get('station_name') or 'Selected station'} · "
+        f"{current.get('timestamp_ist') or 'No fresh reading'} IST · Open-Meteo/CAMS modelled"
+    )
 
     scale = go.Figure()
     for item in HEALTH_CATEGORIES:
@@ -1535,12 +1517,7 @@ def render_health_guidance_section(
         showlegend=False,
     )
     st.plotly_chart(scale, width="stretch", config={"displayModeBar": False})
-    if category is None:
-        st.info(
-            f"Estimated category unavailable. {guidance.get('reason') or 'Recent station data is insufficient.'} "
-            f"At least 16 distinct valid readings and a fresh latest reading are required."
-        )
-    else:
+    if category is not None:
         st.markdown(f"**General precaution:** {category['guidance']}")
 
     st.markdown("### B. Personal Exposure Insights")

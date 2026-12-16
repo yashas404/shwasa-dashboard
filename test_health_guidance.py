@@ -251,7 +251,7 @@ class AttributionAndDashboardTests(unittest.TestCase):
             "note": "Synthetic trend data.",
         }
         render(available, station, summary, {}, recommendation, trends)
-        self.assertIn(("metric", "Rolling 24-hour PM2.5 mean", "45.12 µg/m³"), fake_st.messages)
+        self.assertNotIn(("metric", "Rolling 24-hour PM2.5 mean", "45.12 µg/m³"), fake_st.messages)
         self.assertIn(("metric", "Latest hourly PM2.5 estimate", "42.50 µg/m³"), fake_st.messages)
         self.assertIn(("metric", "Today's cumulative exposure proxy", "2.5000 µg·h/m³"), fake_st.messages)
         self.assertEqual(len(fake_st.figures), 6)
@@ -277,8 +277,9 @@ class AttributionAndDashboardTests(unittest.TestCase):
             "sources": [{"label": "Official CPCB", "url": CPCB_LIVE_ADVISORY_SOURCE}],
         })
         rendered_text = " ".join(str(item) for item in fake_st.messages)
-        self.assertIn("category unavailable", rendered_text)
-        self.assertIn("Only 5 readings", rendered_text)
+        self.assertNotIn("Rolling 24-hour PM2.5 mean", rendered_text)
+        self.assertNotIn("Estimated PM2.5-based category", rendered_text)
+        self.assertNotIn("category unavailable", rendered_text)
         self.assertIn("Official local CPCB air-quality information", rendered_text)
         self.assertEqual(len(fake_st.figures), 1)
         self.assertEqual(len(fake_st.figures[0].data), 6)
